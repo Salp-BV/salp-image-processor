@@ -7,7 +7,7 @@ import secrets
 import socket
 import ipaddress
 import threading
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 from contextlib import asynccontextmanager
 
 import torch
@@ -468,7 +468,21 @@ async def lifespan(app: FastAPI):
     if DEVICE == "cuda":
         torch.cuda.empty_cache()
 
-app = FastAPI(title="Salp GPU Image Processor", lifespan=lifespan)
+def is_production_env() -> bool:
+    for var_name in ("APP_ENV", "ENVIRONMENT"):
+        if os.getenv(var_name, "").strip().lower() in ("production", "prod"):
+            return True
+    return False
+
+_IS_PRODUCTION = is_production_env()
+
+app = FastAPI(
+    title="Salp GPU Image Processor",
+    lifespan=lifespan,
+    docs_url=None if _IS_PRODUCTION else "/docs",
+    redoc_url=None if _IS_PRODUCTION else "/redoc",
+    openapi_url=None if _IS_PRODUCTION else "/openapi.json",
+)
 
 # Auth: Supports IMAGE_PROCESSOR_API_KEY, VERDA_API_KEY, or RUNPOD_API_KEY
 IMAGE_PROCESSOR_API_KEY = os.getenv("IMAGE_PROCESSOR_API_KEY", "").strip()
@@ -491,70 +505,142 @@ def verify_api_key(request: Request, credentials: HTTPAuthorizationCredentials =
 
 # SSRF Network Protection
 DISALLOWED_IP_NETWORKS = [
-    ipaddress.ip_network("0.0.0.0/8"), ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("169.254.0.0/16"), ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"), ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"), ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),        # Carrier-Grade NAT (RFC 6598)
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),       # Cloud metadata (AWS, GCP, Hetzner, Scaleway)
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.0.0.0/24"),
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("192.88.99.0/24"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("240.0.0.0/4"),
+    ipaddress.ip_network("255.255.255.255/32"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
 ]
 
-def fetch_image_securely(image_url: str, max_size_bytes: int = 25 * 1024 * 1024) -> bytes:
-    parsed = urlparse(image_url.strip())
-    if not parsed.hostname:
-        raise HTTPException(status_code=400, detail="Malformed URL: missing hostname.")
-    if parsed.scheme != "https" and os.getenv("ENVIRONMENT") == "production":
-        raise HTTPException(status_code=400, detail="HTTPS scheme strictly required in production.")
-    
+def _validate_ip_address(ip_str: str) -> None:
+    """Validates a single IP (including IPv4-mapped IPv6) is strictly public and routable."""
+    clean_ip = ip_str.split("%", 1)[0]
+    ip_obj = ipaddress.ip_address(clean_ip)
+
+    candidates = [ip_obj]
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        candidates.append(ip_obj.ipv4_mapped)
+
+    for candidate in candidates:
+        if (
+            candidate.is_private
+            or candidate.is_loopback
+            or candidate.is_link_local
+            or candidate.is_multicast
+            or candidate.is_reserved
+            or candidate.is_unspecified
+        ):
+            raise ValueError(f"Prohibited private/internal IP address: {ip_str}")
+
+        for net in DISALLOWED_IP_NETWORKS:
+            if candidate.version == net.version and candidate in net:
+                raise ValueError(f"Prohibited private/internal IP address: {ip_str}")
+
+def resolve_and_validate_ip(hostname: str) -> str:
+    """Resolves DNS hostname and verifies that ALL returned IPs are strictly public."""
+    # Direct IP literal check (blocks IPv4, IPv6, and IPv4-mapped IPv6 literals before DNS)
     try:
-        resolved_ip = socket.getaddrinfo(parsed.hostname, None, socket.AF_INET)[0][4][0]
-        ip_obj = ipaddress.ip_address(resolved_ip)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"DNS resolution failed: {str(e)}")
+        ipaddress.ip_address(hostname.split("%", 1)[0])
+    except ValueError:
+        pass
+    else:
+        _validate_ip_address(hostname)
+        return hostname
 
-    if (
-        ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or ip_obj.is_unspecified
-    ):
-        raise HTTPException(status_code=400, detail="Prohibited private/internal IP address.")
+    addr_info = socket.getaddrinfo(hostname, None, socket.AF_INET)
+    if not addr_info:
+        raise ValueError("DNS resolution yielded no records.")
 
-    for net in DISALLOWED_IP_NETWORKS:
-        if ip_obj in net:
-            raise HTTPException(status_code=400, detail="Prohibited private/internal IP address.")
+    validated_ips = []
+    for entry in addr_info:
+        ip_str = entry[4][0]
+        _validate_ip_address(ip_str)
+        validated_ips.append(ip_str)
 
+    return validated_ips[0]
+
+def fetch_image_securely(image_url: str, max_size_bytes: int = 25 * 1024 * 1024, max_redirects: int = 5) -> bytes:
+    current_url = image_url.strip()
     req_headers = {
         "User-Agent": "Salp-Image-Processor/2.0 (Zero-Trust Security Bot)",
         "Accept": "image/*,*/*;q=0.8",
     }
 
-    try:
-        resp = requests.get(
-            image_url,
-            headers=req_headers,
-            stream=True,
-            timeout=(5.0, 15.0),
-        )
-        if resp.status_code != 200:
-            raise HTTPException(status_code=400, detail=f"Image download failed: HTTP {resp.status_code}")
-        
-        chunks = []
-        downloaded = 0
-        for chunk in resp.iter_content(chunk_size=65536):
-            if chunk:
-                downloaded += len(chunk)
-                if downloaded > max_size_bytes:
-                    raise HTTPException(status_code=413, detail="Payload Too Large: image exceeds 25MB limit.")
-                chunks.append(chunk)
-        return b"".join(chunks)
-    except HTTPException:
-        raise
-    except requests.exceptions.Timeout as e:
-        raise HTTPException(status_code=504, detail=f"Image download timed out: {str(e)}")
-    except requests.exceptions.RequestException as e:
-        raise HTTPException(status_code=502, detail=f"Image download failed: {str(e)}")
+    for _ in range(max_redirects + 1):
+        parsed = urlparse(current_url)
+        if parsed.scheme not in ("https", "http"):
+            raise HTTPException(status_code=400, detail="Invalid URL scheme. Only HTTP(S) supported.")
+        if not parsed.hostname:
+            raise HTTPException(status_code=400, detail="Malformed URL: missing hostname.")
+        if parsed.scheme != "https" and is_production_env():
+            raise HTTPException(status_code=400, detail="HTTPS scheme strictly required in production.")
+
+        try:
+            resolve_and_validate_ip(parsed.hostname)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"SSRF Security Violation: {str(e)}")
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"DNS resolution failed: {str(e)}")
+
+        try:
+            resp = requests.get(
+                current_url,
+                headers=req_headers,
+                stream=True,
+                timeout=(5.0, 15.0),
+                allow_redirects=False,
+            )
+        except requests.exceptions.Timeout as e:
+            raise HTTPException(status_code=504, detail=f"Image download timed out: {str(e)}")
+        except requests.exceptions.RequestException as e:
+            raise HTTPException(status_code=502, detail=f"Image download failed: {str(e)}")
+
+        try:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location")
+                if not location:
+                    raise HTTPException(status_code=400, detail="Redirect response without Location header.")
+                current_url = urljoin(current_url, location)
+                continue
+
+            if resp.status_code != 200:
+                raise HTTPException(status_code=400, detail=f"Image download failed: HTTP {resp.status_code}")
+
+            chunks = []
+            downloaded = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if chunk:
+                    downloaded += len(chunk)
+                    if downloaded > max_size_bytes:
+                        raise HTTPException(status_code=413, detail="Payload Too Large: image exceeds 25MB limit.")
+                    chunks.append(chunk)
+            return b"".join(chunks)
+        except HTTPException:
+            raise
+        except requests.exceptions.Timeout as e:
+            raise HTTPException(status_code=504, detail=f"Image download timed out: {str(e)}")
+        except requests.exceptions.RequestException as e:
+            raise HTTPException(status_code=502, detail=f"Image download failed: {str(e)}")
+        finally:
+            resp.close()
+
+    raise HTTPException(status_code=400, detail="Too many redirects encountered while fetching image.")
 
 # Health Probes for Serverless Load Balancers & Gateways
 @app.get("/ping")

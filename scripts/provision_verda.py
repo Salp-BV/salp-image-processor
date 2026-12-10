@@ -204,11 +204,13 @@ def provision(env_name: str = "staging"):
     existing_deployments = resp.json()
     existing = next((d for d in existing_deployments if d.get("name") == deployment_name), None)
 
+    api_key_secret_ref = "salp-inference-key-prod" if is_prod else "salp-inference-key-staging"
     env_vars = [
         {"name": "PORT", "value_or_reference_to_secret": "8080", "type": "plain"},
-        {"name": "IMAGE_PROCESSOR_API_KEY", "value_or_reference_to_secret": IMAGE_PROCESSOR_API_KEY, "type": "plain"},
-        {"name": "VERDA_API_KEY", "value_or_reference_to_secret": IMAGE_PROCESSOR_API_KEY, "type": "plain"},
+        {"name": "IMAGE_PROCESSOR_API_KEY", "value_or_reference_to_secret": api_key_secret_ref, "type": "secret"},
+        {"name": "VERDA_API_KEY", "value_or_reference_to_secret": api_key_secret_ref, "type": "secret"},
         {"name": "ENVIRONMENT", "value_or_reference_to_secret": env_name, "type": "plain"},
+        {"name": "APP_ENV", "value_or_reference_to_secret": env_name, "type": "plain"},
     ]
 
     container_def = {

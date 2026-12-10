@@ -1,3 +1,4 @@
+import importlib
 import sys
 import socket
 import pytest
@@ -390,3 +391,257 @@ def test_select_available_compute_falls_back_when_l40s_unavailable():
 def test_select_available_compute_defaults_on_error():
     with patch("requests.get", side_effect=requests.RequestException("boom")):
         assert select_available_compute({"Authorization": "Bearer tok"}) == {"name": "L40S", "size": 1}
+
+
+_APP_CPU_MODULE = None
+
+
+def _load_app_cpu():
+    """Import app (CPU) once safely even without an ONNX model file on disk."""
+    global _APP_CPU_MODULE
+    if _APP_CPU_MODULE is not None:
+        return _APP_CPU_MODULE
+
+    if "onnxruntime" not in sys.modules:
+        mock_ort = MagicMock()
+        sys.modules["onnxruntime"] = mock_ort
+        import app as app_cpu
+    else:
+        with patch("onnxruntime.InferenceSession", return_value=MagicMock()):
+            import app as app_cpu
+
+    _APP_CPU_MODULE = app_cpu
+    return _APP_CPU_MODULE
+
+
+@pytest.mark.parametrize(
+    "redirect_target",
+    [
+        "http://127.0.0.1/admin",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:127.0.0.1]/secret",
+        "http://[::1]/secret",
+    ],
+)
+def test_app_gpu_ssrf_blocks_redirect_to_internal_targets(redirect_target):
+    app_gpu = _load_app_gpu()
+    redirect_resp = MagicMock()
+    redirect_resp.status_code = 302
+    redirect_resp.headers = {"Location": redirect_target}
+
+    with patch("socket.getaddrinfo") as mock_getaddrinfo, patch("requests.get", return_value=redirect_resp) as mock_get:
+        mock_getaddrinfo.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+        ]
+
+        with pytest.raises(HTTPException) as exc_info:
+            app_gpu.fetch_image_securely("https://cdn.example.com/start.jpg")
+
+        assert exc_info.value.status_code == 400
+        assert mock_get.call_count == 1
+        assert mock_get.call_args[1]["allow_redirects"] is False
+
+
+@pytest.mark.parametrize(
+    "redirect_target",
+    [
+        "http://127.0.0.1/admin",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:127.0.0.1]/secret",
+    ],
+)
+def test_app_cpu_ssrf_blocks_redirect_to_internal_targets(redirect_target):
+    app_cpu = _load_app_cpu()
+    redirect_resp = MagicMock()
+    redirect_resp.status_code = 302
+    redirect_resp.headers = {"Location": redirect_target}
+
+    with patch("socket.getaddrinfo") as mock_getaddrinfo, patch("requests.get", return_value=redirect_resp) as mock_get:
+        mock_getaddrinfo.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+        ]
+
+        with pytest.raises(HTTPException) as exc_info:
+            app_cpu.fetch_image_securely("https://cdn.example.com/start.jpg")
+
+        assert exc_info.value.status_code == 400
+        assert mock_get.call_count == 1
+        assert mock_get.call_args[1]["allow_redirects"] is False
+
+
+def test_app_gpu_ssrf_follows_valid_public_redirect():
+    app_gpu = _load_app_gpu()
+    redirect_resp = MagicMock()
+    redirect_resp.status_code = 302
+    redirect_resp.headers = {"Location": "https://cdn2.example.com/final.jpg"}
+
+    ok_resp = MagicMock()
+    ok_resp.status_code = 200
+    ok_resp.headers = {"Content-Type": "image/jpeg"}
+    ok_resp.iter_content.return_value = [b"valid-jpg-bytes"]
+
+    with patch("socket.getaddrinfo") as mock_getaddrinfo, patch(
+        "requests.get", side_effect=[redirect_resp, ok_resp]
+    ) as mock_get:
+        mock_getaddrinfo.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+        ]
+        data = app_gpu.fetch_image_securely("https://cdn.example.com/start.jpg")
+        assert data == b"valid-jpg-bytes"
+        assert mock_get.call_count == 2
+        assert mock_get.call_args_list[0][1]["allow_redirects"] is False
+        assert mock_get.call_args_list[1][1]["allow_redirects"] is False
+
+
+@pytest.mark.parametrize(
+    "bad_ip",
+    [
+        "10.0.0.1",
+        "172.16.0.5",
+        "192.168.1.10",
+        "127.0.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.5",
+        "::ffff:169.254.169.254",
+    ],
+)
+def test_app_gpu_ssrf_blocks_multi_record_dns_with_internal_ip(bad_ip):
+    app_gpu = _load_app_gpu()
+    records = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (bad_ip, 0)),
+    ]
+    with patch("socket.getaddrinfo", return_value=records), patch("requests.get") as mock_get:
+        with pytest.raises(HTTPException) as exc_info:
+            app_gpu.fetch_image_securely("https://dual-record.example.com/image.jpg")
+
+        assert exc_info.value.status_code == 400
+        assert "SSRF Security Violation" in exc_info.value.detail
+        mock_get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "bad_ip",
+    [
+        "10.0.0.1",
+        "127.0.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "::ffff:127.0.0.1",
+        "::ffff:192.168.1.1",
+    ],
+)
+def test_app_cpu_ssrf_blocks_multi_record_dns_with_internal_ip(bad_ip):
+    app_cpu = _load_app_cpu()
+    records = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (bad_ip, 0)),
+    ]
+    with patch("socket.getaddrinfo", return_value=records), patch("requests.get") as mock_get:
+        with pytest.raises(HTTPException) as exc_info:
+            app_cpu.fetch_image_securely("https://dual-record.example.com/image.jpg")
+
+        assert exc_info.value.status_code == 400
+        assert "SSRF Security Violation" in exc_info.value.detail
+        mock_get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("env_var", "env_val"),
+    [
+        ("APP_ENV", "production"),
+        ("APP_ENV", "prod"),
+        ("ENVIRONMENT", "production"),
+        ("ENVIRONMENT", "prod"),
+    ],
+)
+def test_https_enforced_in_production_for_both_env_vars(monkeypatch, env_var, env_val):
+    app_gpu = _load_app_gpu()
+    app_cpu = _load_app_cpu()
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.setenv(env_var, env_val)
+
+    with pytest.raises(HTTPException) as gpu_exc:
+        app_gpu.fetch_image_securely("http://cdn.example.com/photo.jpg")
+    assert gpu_exc.value.status_code == 400
+
+    with pytest.raises(HTTPException) as cpu_exc:
+        app_cpu.fetch_image_securely("http://cdn.example.com/photo.jpg")
+    assert cpu_exc.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("env_var", "env_val"),
+    [
+        ("APP_ENV", "production"),
+        ("ENVIRONMENT", "prod"),
+    ],
+)
+def test_openapi_docs_disabled_in_production(monkeypatch, env_var, env_val):
+    app_gpu = _load_app_gpu()
+    app_cpu = _load_app_cpu()
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.setenv(env_var, env_val)
+
+    reloaded_gpu = importlib.reload(app_gpu)
+    assert reloaded_gpu.app.docs_url is None
+    assert reloaded_gpu.app.redoc_url is None
+    assert reloaded_gpu.app.openapi_url is None
+
+    with patch("onnxruntime.InferenceSession", return_value=MagicMock()):
+        reloaded_cpu = importlib.reload(app_cpu)
+    assert reloaded_cpu.app.docs_url is None
+    assert reloaded_cpu.app.redoc_url is None
+    assert reloaded_cpu.app.openapi_url is None
+
+    # Restore non-production module state for subsequent tests
+    monkeypatch.delenv(env_var, raising=False)
+    importlib.reload(app_gpu)
+    with patch("onnxruntime.InferenceSession", return_value=MagicMock()):
+        importlib.reload(app_cpu)
+
+
+@pytest.mark.parametrize(
+    ("env_name", "expected_deployment", "expected_secret_ref"),
+    [
+        ("staging", "salp-img-staging", "salp-inference-key-staging"),
+        ("production", "salp-img-production", "salp-inference-key-prod"),
+    ],
+)
+def test_provision_uses_verda_secret_store_references(env_name, expected_deployment, expected_secret_ref):
+    with patch("scripts.provision_verda.get_auth_headers", return_value={"Authorization": "Bearer tok"}), \
+         patch("scripts.provision_verda.ensure_ghcr_credentials", return_value="ghcr-salp-registry"), \
+         patch("scripts.provision_verda.select_available_compute", return_value={"name": "L40S", "size": 1}), \
+         patch("scripts.provision_verda.update_deployment_scaling"), \
+         patch("scripts.provision_verda.ensure_deployment_resumed"), \
+         patch("scripts.provision_verda.time.sleep"), \
+         patch("requests.get") as mock_get, \
+         patch("requests.patch") as mock_patch:
+        list_resp = MagicMock(status_code=200)
+        list_resp.json.return_value = [{"name": expected_deployment}]
+        detail_resp = MagicMock(status_code=200)
+        detail_resp.json.return_value = {
+            "status": "healthy",
+            "endpoint_base_url": f"https://containers.datacrunch.io/{expected_deployment}",
+        }
+        mock_get.side_effect = [list_resp, detail_resp]
+        mock_patch.return_value = MagicMock(status_code=200)
+
+        provision(env_name)
+
+        patch_payload = mock_patch.call_args[1]["json"]
+        env_entries = {e["name"]: e for e in patch_payload["containers"][0]["env"]}
+        assert env_entries["IMAGE_PROCESSOR_API_KEY"] == {
+            "name": "IMAGE_PROCESSOR_API_KEY",
+            "value_or_reference_to_secret": expected_secret_ref,
+            "type": "secret",
+        }
+        assert env_entries["VERDA_API_KEY"] == {
+            "name": "VERDA_API_KEY",
+            "value_or_reference_to_secret": expected_secret_ref,
+            "type": "secret",
+        }
