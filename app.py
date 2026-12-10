@@ -53,11 +53,20 @@ if sentry_dsn:
         send_default_pii=False,
     )
 
+def is_production_env() -> bool:
+    for var_name in ("APP_ENV", "ENVIRONMENT"):
+        if os.getenv(var_name, "").strip().lower() in ("production", "prod"):
+            return True
+    return False
+
+_IS_PRODUCTION = is_production_env()
+
 app = FastAPI(
     title="Salp CPU Image Processor",
     description="Zero-Trust Background Removal with Automated PIL Contact Shadows",
-    docs_url=None if os.getenv("ENVIRONMENT") == "production" else "/docs",
+    docs_url=None if _IS_PRODUCTION else "/docs",
     redoc_url=None,
+    openapi_url=None if _IS_PRODUCTION else "/openapi.json",
 )
 
 def trim_memory():
@@ -160,26 +169,56 @@ DISALLOWED_IP_NETWORKS = [
     ipaddress.ip_network("::/128"),
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
 ]
 
-def resolve_and_validate_ip(hostname: str) -> str:
-    """Resolves DNS hostname and verifies that resolved IP is strictly public and non-internal."""
-    try:
-        addr_info = socket.getaddrinfo(hostname, None)
-        if not addr_info:
-            raise ValueError("DNS resolution yielded no records.")
-        
-        ip_str = addr_info[0][4][0]
-        ip_obj = ipaddress.ip_address(ip_str)
+def _validate_ip_address(ip_str: str) -> None:
+    """Validates a single IP (including IPv4-mapped IPv6) is strictly public and routable."""
+    clean_ip = ip_str.split("%", 1)[0]
+    ip_obj = ipaddress.ip_address(clean_ip)
 
-        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved or ip_obj.is_unspecified:
+    candidates = [ip_obj]
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        candidates.append(ip_obj.ipv4_mapped)
+
+    for candidate in candidates:
+        if (
+            candidate.is_private
+            or candidate.is_loopback
+            or candidate.is_link_local
+            or candidate.is_multicast
+            or candidate.is_reserved
+            or candidate.is_unspecified
+        ):
             raise ValueError(f"Prohibited non-public IP resolved: {ip_str}")
 
         for net in DISALLOWED_IP_NETWORKS:
-            if ip_obj in net:
+            if candidate.version == net.version and candidate in net:
                 raise ValueError(f"Prohibited network range IP resolved: {ip_str}")
 
-        return ip_str
+def resolve_and_validate_ip(hostname: str) -> str:
+    """Resolves DNS hostname and verifies that ALL resolved IPs are strictly public and non-internal."""
+    try:
+        # Direct IP literal check (handles IPv4, IPv6, and IPv4-mapped IPv6 literals before DNS)
+        try:
+            ipaddress.ip_address(hostname.split("%", 1)[0])
+        except ValueError:
+            pass
+        else:
+            _validate_ip_address(hostname)
+            return hostname
+
+        addr_info = socket.getaddrinfo(hostname, None)
+        if not addr_info:
+            raise ValueError("DNS resolution yielded no records.")
+
+        validated_ips = []
+        for entry in addr_info:
+            ip_str = entry[4][0]
+            _validate_ip_address(ip_str)
+            validated_ips.append(ip_str)
+
+        return validated_ips[0]
     except Exception as e:
         raise ValueError(f"Network validation failure for {hostname}: {str(e)}")
 
@@ -201,8 +240,8 @@ def fetch_image_securely(image_url: str, max_size_bytes: int = 25 * 1024 * 1024,
         if not parsed.hostname:
             raise HTTPException(status_code=400, detail="Malformed URL: missing hostname.")
 
-        # In non-development environments, block insecure HTTP
-        if os.getenv("ENVIRONMENT") == "production" and parsed.scheme != "https":
+        # In production environments, block insecure HTTP
+        if is_production_env() and parsed.scheme != "https":
             raise HTTPException(status_code=400, detail="Insecure HTTP protocol is prohibited in production. Use HTTPS.")
 
         try:
@@ -227,35 +266,39 @@ def fetch_image_securely(image_url: str, max_size_bytes: int = 25 * 1024 * 1024,
                 timeout=(5.0, 15.0),
                 allow_redirects=False,
             )
+            try:
+                # Handle manual redirect validation
+                if resp.status_code in [301, 302, 303, 307, 308]:
+                    location = resp.headers.get("Location")
+                    if not location:
+                        raise HTTPException(status_code=400, detail="Redirect response without Location header.")
+                    current_url = urljoin(current_url, location)
+                    continue
 
-            # Handle manual redirect validation
-            if resp.status_code in [301, 302, 303, 307, 308]:
-                location = resp.headers.get("Location")
-                if not location:
-                    raise HTTPException(status_code=400, detail="Redirect response without Location header.")
-                current_url = urljoin(current_url, location)
-                continue
+                if resp.status_code != 200:
+                    raise HTTPException(status_code=400, detail=f"Failed to fetch image: HTTP {resp.status_code}")
 
-            if resp.status_code != 200:
-                raise HTTPException(status_code=400, detail=f"Failed to fetch image: HTTP {resp.status_code}")
+                # Verify Content-Type
+                c_type = resp.headers.get("Content-Type", "").lower()
+                if c_type and not (c_type.startswith("image/") or "octet-stream" in c_type or "binary" in c_type):
+                    raise HTTPException(status_code=400, detail=f"Invalid MIME Content-Type: {c_type}. Must be an image.")
 
-            # Verify Content-Type
-            c_type = resp.headers.get("Content-Type", "").lower()
-            if c_type and not (c_type.startswith("image/") or "octet-stream" in c_type or "binary" in c_type):
-                raise HTTPException(status_code=400, detail=f"Invalid MIME Content-Type: {c_type}. Must be an image.")
+                # Read chunks with strict size enforcement
+                chunks = []
+                downloaded = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        downloaded += len(chunk)
+                        if downloaded > max_size_bytes:
+                            raise HTTPException(status_code=413, detail="Payload Too Large: image exceeds 25MB limit.")
+                        chunks.append(chunk)
 
-            # Read chunks with strict size enforcement
-            chunks = []
-            downloaded = 0
-            for chunk in resp.iter_content(chunk_size=65536):
-                if chunk:
-                    downloaded += len(chunk)
-                    if downloaded > max_size_bytes:
-                        raise HTTPException(status_code=413, detail="Payload Too Large: image exceeds 25MB limit.")
-                    chunks.append(chunk)
+                return b"".join(chunks)
+            finally:
+                resp.close()
 
-            return b"".join(chunks)
-
+        except HTTPException:
+            raise
         except requests.exceptions.RequestException as req_err:
             raise HTTPException(status_code=400, detail=f"Image download network error: {str(req_err)}")
 
@@ -279,7 +322,7 @@ def root():
         "status": "ok", 
         "service": "salp-image-processor", 
         "message": "Salp Zero-Trust Background Removal Microservice",
-        "docs": "/docs" if os.getenv("ENVIRONMENT") != "production" else None
+        "docs": None if is_production_env() else "/docs"
     }
 
 # --------------------------------------------------------------------------
