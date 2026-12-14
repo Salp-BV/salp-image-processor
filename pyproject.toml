@@ -1,0 +1,41 @@
+[project]
+name = "salp-image-processor"
+version = "2.0.0"
+description = "Salp zero-trust product image background removal and studio contact shadow microservice"
+requires-python = ">=3.11"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+exclude = [
+    ".git",
+    ".pytest_cache",
+    ".venv",
+    "__pycache__",
+    "models",
+    "tests_output",
+    "tests_eval",
+]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # pyflakes
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+    "I",   # isort
+]
+ignore = [
+    "E501",  # line length (handled by formatter; avoid false-positive noise on long URLs/messages)
+    "B008",  # FastAPI Depends(...) in function parameter defaults is idiomatic
+    "B904",  # raise HTTPException inside except blocks without explicit from clause
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

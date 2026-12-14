@@ -1,26 +1,24 @@
 import io
+import ipaddress
 import os
-import gc
 import re
-import sys
 import secrets
 import socket
-import ipaddress
 import threading
-from urllib.parse import urlparse, urljoin
 from contextlib import asynccontextmanager
+from urllib.parse import urljoin, urlparse
 
-import torch
 import numpy as np
-from PIL import Image, ImageFilter, ImageDraw
+import requests
+import sentry_sdk
+import torch
+import urllib3.util.connection
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from PIL import Image, ImageDraw, ImageFilter
 from torchvision import transforms
 from transformers import AutoModelForImageSegmentation
-from fastapi import FastAPI, HTTPException, Depends, status, Request
-from fastapi.responses import StreamingResponse
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-import requests
-import urllib3.util.connection
-import sentry_sdk
 
 # Force IPv4 (AF_INET) resolution for urllib3/requests so container connections to
 # dual-stack CDN hosts (e.g. *.b-cdn.net) never hang on unreachable IPv6 routes.
@@ -30,12 +28,13 @@ Image.MAX_IMAGE_PIXELS = 16_000_000
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 def scrub_sentry_event(event, hint):
-    if "request" in event:
-        headers = event["request"].get("headers", {})
-        if "authorization" in headers:
-            headers["authorization"] = "[SCRUBBED]"
-        if "x-api-key" in headers:
-            headers["x-api-key"] = "[SCRUBBED]"
+    request = event.get("request")
+    if isinstance(request, dict):
+        headers = request.get("headers")
+        if isinstance(headers, dict):
+            for key in list(headers.keys()):
+                if key.lower() in ("authorization", "x-api-key"):
+                    headers[key] = "[SCRUBBED]"
     return event
 
 sentry_dsn = os.getenv("SENTRY_DSN")
@@ -163,7 +162,6 @@ def detect_and_repair_hand_occlusion(
     cy0, cy1 = y0 + int(fh * 0.30), y0 + int(fh * 0.70)
     cx0, cx1 = x0 + int(fw * 0.30), x0 + int(fw * 0.70)
     core_fg = fg_non_strap[cy0:cy1, cx0:cx1]
-    core_non_skin = core_fg & (~base_skin[cy0:cy1, cx0:cx1])
 
     if np.sum(core_fg) < 40:
         return orig_image, mask_np, {"hand_repaired": False, "occlusion_ratio": 0.0}
@@ -661,7 +659,6 @@ def health():
 @app.post("/remove-background")
 def remove_background(payload: dict, authenticated: bool = Depends(verify_api_key)):
     image_url = payload.get("image_url")
-    title = payload.get("title", "").strip()
     min_res = int(payload.get("min_resolution", 800))
     
     if not image_url:

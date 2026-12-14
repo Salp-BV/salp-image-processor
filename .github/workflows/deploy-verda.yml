@@ -18,7 +18,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  test:
+    name: Lint & Offline Unit Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Lightweight Test & Lint Dependencies
+        run: |
+          pip install --upgrade pip
+          pip install "fastapi>=0.110.0" "httpx>=0.27.0" "numpy>=1.26.0,<2.0.0" "pillow>=10.2.0" "requests>=2.31.0" "sentry-sdk[fastapi]>=2.0.0" pytest ruff
+
+      - name: Run Ruff Lint
+        run: ruff check .
+
+      - name: Run Offline Pytest Suite
+        run: pytest -v tests/test_health.py tests/test_pipeline_invariants.py
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read

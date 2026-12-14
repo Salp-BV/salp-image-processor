@@ -1,21 +1,22 @@
 import importlib
-import sys
 import socket
+import sys
+from unittest.mock import MagicMock, patch
+
+import numpy as np
 import pytest
 import requests
-import numpy as np
-from PIL import Image
 import urllib3.util.connection
-from unittest.mock import patch, MagicMock
 from fastapi import HTTPException
+from PIL import Image
 
 from scripts.provision_verda import (
-    update_deployment_scaling,
+    API_BASE,
     ensure_deployment_resumed,
-    select_available_compute,
     get_auth_headers,
     provision,
-    API_BASE,
+    select_available_compute,
+    update_deployment_scaling,
 )
 
 _APP_GPU_MODULE = None

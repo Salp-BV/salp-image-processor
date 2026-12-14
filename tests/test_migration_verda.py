@@ -3,12 +3,13 @@ Verda GPU Migration Verification Test Suite
 Executes complete automated validation across Health, Security, Functional Categories,
 #FFFFFF Corner & Perimeter Purity, Shadow Placement, and RTX/L40S Latency SLA.
 """
-import os
 import io
+import os
 import time
-import requests
-import pytest
+
 import numpy as np
+import pytest
+import requests
 from PIL import Image
 
 # Credentials are injected into os.environ via `salp-exec --scope ai-providers -- pytest`

@@ -1,16 +1,19 @@
-import os
 import io
+import os
 import time
+
 import requests
 from PIL import Image
+
 from app import remove_background_and_anchor
+
 
 def run_scenarios():
     print("=== STARTING MULTI-SCENARIO IMAGE PIPELINE TESTING ===")
     
     # 1. Download baseline control sneaker image
     control_url = "https://images.unsplash.com/photo-1542291026-7eec264c27ff?w=800&auto=format&fit=crop&q=60"
-    print(f"Downloading baseline control shoe photo from Unsplash...")
+    print("Downloading baseline control shoe photo from Unsplash...")
     response = requests.get(control_url, timeout=10)
     response.raise_for_status()
     base_img = Image.open(io.BytesIO(response.content)).convert("RGB")
