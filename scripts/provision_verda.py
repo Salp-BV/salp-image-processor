@@ -21,7 +21,7 @@ def load_vault_env() -> None:
 
 VERDA_CLIENT_ID = os.getenv("VERDA_CLIENT_ID", "").strip()
 VERDA_CLIENT_SECRET = os.getenv("VERDA_CLIENT_SECRET", "").strip()
-IMAGE_PROCESSOR_API_KEY = os.getenv("IMAGE_PROCESSOR_API_KEY", os.getenv("RUNPOD_API_KEY", "")).strip()
+IMAGE_PROCESSOR_API_KEY = os.getenv("IMAGE_PROCESSOR_API_KEY", "").strip()
 GITHUB_PACKAGES_PAT = os.getenv("GITHUB_PACKAGES_PAT", "").strip()
 
 API_BASE = "https://api.verda.com/v1"
@@ -85,7 +85,7 @@ def update_deployment_scaling(deployment_name: str, headers: dict) -> None:
             "min_replicas": 0,
             "max_replicas": 4 if "production" in deployment_name else 2,
             "scale_down_delay_seconds": 300,
-            "concurrent_requests_per_replica": 4,
+            "concurrent_requests_per_replica": 2,
         }
     }
     scaling_resp = requests.patch(
@@ -100,7 +100,7 @@ def update_deployment_scaling(deployment_name: str, headers: dict) -> None:
             "min_replicas": 0,
             "max_replicas": 4 if "production" in deployment_name else 2,
             "scale_down_delay_seconds": 300,
-            "concurrent_requests_per_replica": 4,
+            "concurrent_requests_per_replica": 2,
         }
         fallback_resp = requests.patch(
             f"{API_BASE}/container-deployments/{deployment_name}/scaling",
@@ -118,7 +118,23 @@ def update_deployment_scaling(deployment_name: str, headers: dict) -> None:
         print("✅ Scaling configuration updated successfully.")
 
 
-PREFERRED_COMPUTE_TYPES = ("L40S", "RTX PRO 6000", "H100", "H200", "B200", "B300")
+PREFERRED_COMPUTE_TYPES = ("L40S", "RTX PRO 6000")
+SENTRY_DSN_SECRET_NAME = "salp-img-sentry-dsn"
+
+
+def verda_secret_exists(headers: dict, secret_name: str) -> bool:
+    """Checks whether a named secret exists in the Verda secret store without exposing values."""
+    try:
+        resp = requests.get(f"{API_BASE}/secrets", headers=headers, timeout=20)
+        if resp.status_code != 200:
+            return False
+        items = resp.json() or []
+        return any(
+            (item.get("name") if isinstance(item, dict) else str(item)) == secret_name
+            for item in items
+        )
+    except Exception:
+        return False
 
 
 def select_available_compute(
@@ -214,6 +230,29 @@ def provision(env_name: str = "staging"):
         {"name": "APP_ENV", "value_or_reference_to_secret": env_name, "type": "plain"},
     ]
 
+    sentry_dsn_env = os.getenv("SENTRY_DSN", "").strip()
+    if verda_secret_exists(headers, SENTRY_DSN_SECRET_NAME):
+        env_vars.append(
+            {
+                "name": "SENTRY_DSN",
+                "value_or_reference_to_secret": SENTRY_DSN_SECRET_NAME,
+                "type": "secret",
+            }
+        )
+    elif sentry_dsn_env:
+        env_vars.append(
+            {
+                "name": "SENTRY_DSN",
+                "value_or_reference_to_secret": sentry_dsn_env,
+                "type": "plain",
+            }
+        )
+    else:
+        print(
+            "⚠️ Verda Sentry DSN secret store entry not found and SENTRY_DSN env var unset; "
+            "skipping SENTRY_DSN injection."
+        )
+
     container_def = {
         "name": f"{deployment_name}-0",
         "image": image_name,
@@ -237,10 +276,10 @@ def provision(env_name: str = "staging"):
             "delay_seconds": 10
         },
         "queue_message_ttl_seconds": 300,
-        "concurrent_requests_per_replica": 4,
+        "concurrent_requests_per_replica": 2,
         "scaling_triggers": {
             "queue_load": {
-                "threshold": 4
+                "threshold": 2
             },
             "cpu_utilization": {
                 "enabled": False,

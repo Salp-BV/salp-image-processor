@@ -53,10 +53,20 @@ jobs:
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
-      - name: Install dependencies
-        run: pip install --upgrade setuptools>=83.0.0 pip>=26.1.2 starlette>=1.3.1 -r requirements.txt pip-audit
-      - name: Run Audit
+      - name: Install CPU dependencies and pip-audit
+        run: |
+          pip install --upgrade "setuptools>=83.0.0" "pip>=26.1.2" "starlette>=1.3.1" pip-audit
+          pip install -r requirements.txt
+      - name: Audit CPU dependencies
         run: pip-audit
+      - name: Audit GPU non-CUDA dependencies
+        run: |
+          # Exclude CUDA-index torch/torchvision wheels and transformers<4.49.0 (tracked in P0-13 Phase 2 BiRefNet vendoring)
+          grep -vE '^\s*(#|$|--extra-index-url|torch==|torchvision==|transformers)' requirements-gpu.txt > /tmp/requirements-gpu-audit.txt
+          python -m venv /tmp/gpu-audit-venv
+          /tmp/gpu-audit-venv/bin/pip install --upgrade "setuptools>=83.0.0" "pip>=26.1.2" "starlette>=1.3.1" pip-audit
+          /tmp/gpu-audit-venv/bin/pip install --no-deps -r /tmp/requirements-gpu-audit.txt
+          /tmp/gpu-audit-venv/bin/pip-audit
 
   sast_scan:
     name: SAST Scan (CodeQL)

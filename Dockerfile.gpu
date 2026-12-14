@@ -33,10 +33,16 @@ COPY requirements-gpu.txt .
 RUN pip install --upgrade pip setuptools wheel && \
     pip install -r requirements-gpu.txt
 
-# Pre-bake complete BiRefNet (MIT) weights
+# Pre-bake complete BiRefNet (MIT) weights pinned to verified immutable HuggingFace commit SHA
+ARG BIREFNET_REVISION=e2bf8e4460fc8fa32bba5ea4d94b3233d367b0e4
 RUN mkdir -p /app/models /app/.cache && \
     python3.11 -c "from huggingface_hub import snapshot_download; \
-    snapshot_download(repo_id='ZhengPeng7/BiRefNet', local_dir='/app/models/birefnet', local_dir_use_symlinks=False)"
+    snapshot_download(repo_id='ZhengPeng7/BiRefNet', revision='${BIREFNET_REVISION}', local_dir='/app/models/birefnet', local_dir_use_symlinks=False)" && \
+    printf '%s\n' \
+      'e7b8c2a74f6cea6a59553d517f71d47f2c1d90e670a13416af17c25fe2f3dc52  /app/models/birefnet/BiRefNet_config.py' \
+      '208771ae626f653d64128fbf2d6ac9f8e645c5cc5e286258a73ec3322bbfe5ef  /app/models/birefnet/birefnet.py' \
+      'b95f5806bfcd575ccff2a9f08816ae0e5d4df1e81b48797f9997f68b531404a5  /app/models/birefnet/handler.py' \
+      | sha256sum -c -
 
 # Stage 2: Hardened Rootless Runtime
 FROM nvidia/cuda:12.8.1-runtime-ubuntu22.04 AS runner
@@ -50,6 +56,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PORT=8080 \
     HOME=/app \
     XDG_CACHE_HOME=/app/.cache \
+    TORCH_HOME=/app/.cache/torch \
+    HF_HOME=/app/.cache/huggingface \
     MODEL_PATH="/app/models/birefnet"
 
 WORKDIR /app
@@ -68,13 +76,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN groupadd -g 10001 appgroup && \
     useradd -u 10001 -g appgroup -s /sbin/nologin -d /app appuser && \
-    mkdir -p /app/.cache /tmp && \
-    chown -R 10001:10001 /app /tmp
+    mkdir -p /app/.cache/huggingface /app/.cache/torch /tmp
 
-COPY --chown=10001:10001 --from=builder /opt/venv /opt/venv
-COPY --chown=10001:10001 --from=builder /app/models /app/models
+COPY --chown=root:root --from=builder /opt/venv /opt/venv
+COPY --chown=root:root --from=builder /app/models /app/models
 COPY --chown=10001:10001 --from=builder /app/.cache /app/.cache
-COPY --chown=10001:10001 app_gpu.py /app/app.py
+COPY --chown=root:root --chmod=0644 app_gpu.py /app/app.py
+
+RUN chown root:root /app /opt/venv /app/models && \
+    chmod 0755 /app /opt/venv /app/models && \
+    chown -R 10001:10001 /app/.cache /tmp && \
+    chmod 1777 /tmp
 
 USER appuser
 

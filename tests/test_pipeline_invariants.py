@@ -82,7 +82,6 @@ def _run_mocked_remove_background(
 
     monkeypatch.setattr(app_gpu, "IMAGE_PROCESSOR_API_KEY", api_key)
     monkeypatch.setattr(app_gpu, "VERDA_API_KEY", "")
-    monkeypatch.setattr(app_gpu, "RUNPOD_API_KEY", "")
     monkeypatch.setattr(app_gpu, "fetch_image_securely", lambda _url: image_bytes)
     monkeypatch.setattr(app_gpu, "image_transforms", MagicMock())
     monkeypatch.setattr(app_gpu, "biref_model", MagicMock())
@@ -278,9 +277,11 @@ def test_dual_header_auth_gpu_accepts_bearer_and_x_api_key_and_rejects_missing_o
     app_gpu = _load_app_gpu()
     monkeypatch.setattr(app_gpu, "IMAGE_PROCESSOR_API_KEY", "gpu-primary-secret")
     monkeypatch.setattr(app_gpu, "VERDA_API_KEY", "verda-secondary-secret")
-    monkeypatch.setattr(app_gpu, "RUNPOD_API_KEY", "")
 
     client = TestClient(app_gpu.app)
+
+    # Legacy RUNPOD_API_KEY must not exist or be accepted
+    assert not hasattr(app_gpu, "RUNPOD_API_KEY")
 
     # Missing token -> 401/403 fail-closed
     resp_missing = client.post("/remove-background", json={"image_url": "https://example.com/a.jpg"})
@@ -302,26 +303,26 @@ def test_dual_header_auth_gpu_accepts_bearer_and_x_api_key_and_rejects_missing_o
     )
     assert resp_bad_xkey.status_code in (401, 403)
 
-    # Valid Authorization: Bearer passes auth (hits 400 validation for missing image_url)
+    # Valid Authorization: Bearer passes auth (hits 422 Pydantic validation for missing image_url)
     with patch.object(app_gpu.secrets, "compare_digest", wraps=app_gpu.secrets.compare_digest) as spy_cmp:
         resp_ok_bearer = client.post(
             "/remove-background",
             json={},
             headers={"Authorization": "Bearer gpu-primary-secret"},
         )
-        assert resp_ok_bearer.status_code == 400
-        assert "image_url" in resp_ok_bearer.json()["detail"]
+        assert resp_ok_bearer.status_code == 422
+        assert any("image_url" in err.get("loc", []) for err in resp_ok_bearer.json()["detail"])
         assert spy_cmp.called
 
-    # Valid X-Api-Key passes auth (hits 400 validation for missing image_url)
+    # Valid X-Api-Key passes auth (hits 422 Pydantic validation for missing image_url)
     with patch.object(app_gpu.secrets, "compare_digest", wraps=app_gpu.secrets.compare_digest) as spy_cmp:
         resp_ok_xkey = client.post(
             "/remove-background",
             json={},
             headers={"X-Api-Key": "verda-secondary-secret"},
         )
-        assert resp_ok_xkey.status_code == 400
-        assert "image_url" in resp_ok_xkey.json()["detail"]
+        assert resp_ok_xkey.status_code == 422
+        assert any("image_url" in err.get("loc", []) for err in resp_ok_xkey.json()["detail"])
         assert spy_cmp.called
 
 
@@ -329,7 +330,6 @@ def test_dual_header_auth_gpu_fails_closed_500_when_unconfigured(monkeypatch):
     app_gpu = _load_app_gpu()
     monkeypatch.setattr(app_gpu, "IMAGE_PROCESSOR_API_KEY", "")
     monkeypatch.setattr(app_gpu, "VERDA_API_KEY", "")
-    monkeypatch.setattr(app_gpu, "RUNPOD_API_KEY", "")
 
     client = TestClient(app_gpu.app)
     resp = client.post(
@@ -361,8 +361,101 @@ def test_auth_cpu_standby_rejects_missing_and_invalid_and_accepts_valid_bearer(m
         json={},
         headers={"Authorization": "Bearer cpu-standby-secret"},
     )
-    assert resp_valid.status_code == 400
-    assert "image_url" in resp_valid.json()["detail"]
+    assert resp_valid.status_code == 422
+    assert any("image_url" in err.get("loc", []) for err in resp_valid.json()["detail"])
+
+
+# ---------------------------------------------------------------------------
+# Pre-Auth 64 KB Body Cap, Strict Pydantic Validation & Sanitized Errors
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("target", ["gpu", "cpu"])
+def test_pre_auth_body_cap_rejects_oversized_content_length_with_413(target):
+    mod = _load_app_gpu() if target == "gpu" else _load_app_cpu()
+    client = TestClient(mod.app)
+    oversized = b'{"image_url":"https://example.com/' + (b"a" * 70_000) + b'.jpg"}'
+
+    # Unauthenticated request must still be rejected with 413 BEFORE auth or JSON parsing
+    resp = client.post(
+        "/remove-background",
+        content=oversized,
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 413
+    assert "64KB" in resp.json()["detail"]
+
+
+@pytest.mark.parametrize("target", ["gpu", "cpu"])
+def test_pre_auth_body_cap_rejects_streaming_chunked_body_over_64kb_with_413(target):
+    mod = _load_app_gpu() if target == "gpu" else _load_app_cpu()
+    client = TestClient(mod.app)
+
+    def _chunk_stream():
+        for _ in range(10):
+            yield b"x" * 8_192
+
+    resp = client.post(
+        "/remove-background",
+        content=_chunk_stream(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 413
+    assert "64KB" in resp.json()["detail"]
+
+
+@pytest.mark.parametrize("target", ["gpu", "cpu"])
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        {"image_url": "file:///etc/passwd"},
+        {"image_url": "ftp://example.com/a.jpg"},
+        {"image_url": "https://example.com/a.jpg", "min_resolution": 32},
+        {"image_url": "https://example.com/a.jpg", "min_resolution": 5000},
+        {"image_url": "https://example.com/a.jpg", "min_resolution": "not-an-int"},
+    ],
+)
+def test_pydantic_schema_rejects_invalid_payloads(monkeypatch, target, bad_payload):
+    mod = _load_app_gpu() if target == "gpu" else _load_app_cpu()
+    monkeypatch.setattr(mod, "IMAGE_PROCESSOR_API_KEY", "test-schema-key")
+    client = TestClient(mod.app)
+
+    resp = client.post(
+        "/remove-background",
+        json=bad_payload,
+        headers={"Authorization": "Bearer test-schema-key"},
+    )
+    assert resp.status_code == 422
+
+
+def test_sanitized_errors_do_not_echo_raw_exception_details(monkeypatch):
+    app_gpu = _load_app_gpu()
+    monkeypatch.setattr(app_gpu, "IMAGE_PROCESSOR_API_KEY", "test-err-key")
+    monkeypatch.setattr(app_gpu, "fetch_image_securely", lambda _url: b"not-a-valid-image")
+
+    client = TestClient(app_gpu.app)
+    resp_400 = client.post(
+        "/remove-background",
+        json={"image_url": "https://salp-media-cdn.b-cdn.net/products/corrupt.jpg", "title": "Legacy Title Field"},
+        headers={"Authorization": "Bearer test-err-key"},
+    )
+    assert resp_400.status_code == 400
+    assert resp_400.json()["detail"] == "Invalid image format or corrupted image data."
+
+    # Verify 500 error also hides raw exception string while still reporting to Sentry
+    valid_img = Image.fromarray(np.full((900, 900, 3), 120, dtype=np.uint8), mode="RGB")
+    monkeypatch.setattr(app_gpu, "fetch_image_securely", lambda _url: _encode_png(valid_img))
+    monkeypatch.setattr(app_gpu, "image_transforms", MagicMock(side_effect=RuntimeError("CUDA_INTERNAL_SECRET_TRACE")))
+    with patch.object(app_gpu.sentry_sdk, "capture_exception") as mock_capture:
+        resp_500 = client.post(
+            "/remove-background",
+            json={"image_url": "https://salp-media-cdn.b-cdn.net/products/good.png"},
+            headers={"Authorization": "Bearer test-err-key"},
+        )
+    assert resp_500.status_code == 500
+    assert resp_500.json()["detail"] == "GPU image processing failed."
+    assert "CUDA_INTERNAL_SECRET_TRACE" not in resp_500.json()["detail"]
+    mock_capture.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
