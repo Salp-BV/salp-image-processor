@@ -249,7 +249,7 @@ def provision(env_name: str = "staging"):
         )
     else:
         print(
-            f"⚠️ Verda secret '{SENTRY_DSN_SECRET_NAME}' not found and SENTRY_DSN env var unset; "
+            "⚠️ Verda Sentry DSN secret store entry not found and SENTRY_DSN env var unset; "
             "skipping SENTRY_DSN injection."
         )
 
