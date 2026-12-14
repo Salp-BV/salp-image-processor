@@ -86,7 +86,9 @@ def _run_mocked_remove_background(
     monkeypatch.setattr(app_gpu, "fetch_image_securely", lambda _url: image_bytes)
     monkeypatch.setattr(app_gpu, "image_transforms", MagicMock())
     monkeypatch.setattr(app_gpu, "biref_model", MagicMock())
-    monkeypatch.setattr(app_gpu.transforms, "ToPILImage", lambda: (lambda _pred: mask_pil))
+    mock_transforms = MagicMock()
+    mock_transforms.ToPILImage = lambda: (lambda _pred: mask_pil)
+    monkeypatch.setattr(app_gpu, "transforms", mock_transforms)
 
     payload = {"image_url": "https://salp-media-cdn.b-cdn.net/products/synthetic.png"}
     if extra_payload:
