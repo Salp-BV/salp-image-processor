@@ -6,6 +6,7 @@ Uses the official Verda Cloud REST API (v1) to idempotently manage serverless GP
 import os
 import sys
 import time
+
 import requests
 
 if sys.platform.startswith("win"):
@@ -269,7 +270,7 @@ def provision(env_name: str = "staging"):
         patch_resp = requests.patch(f"{API_BASE}/container-deployments/{deployment_name}", headers=headers, json=patch_payload, timeout=30)
         if patch_resp.status_code not in [200, 201, 204]:
             raise RuntimeError(f"Failed to update deployment: {patch_resp.status_code} - {patch_resp.text}")
-        print(f"✅ Update submitted successfully.")
+        print("✅ Update submitted successfully.")
 
         update_deployment_scaling(deployment_name, headers)
         ensure_deployment_resumed(deployment_name, headers)
