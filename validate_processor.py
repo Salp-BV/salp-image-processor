@@ -1,8 +1,11 @@
-import time
-from PIL import Image
 import io
+import time
+
 import requests
+from PIL import Image
+
 from app import remove_background_and_anchor
+
 
 def run_validation():
     # Use a high-quality public shoe/product photo from Unsplash for testing
@@ -22,7 +25,7 @@ def run_validation():
     
     output_path = "test_output.jpg"
     final_image.save(output_path, "JPEG", quality=90)
-    print(f"\n=== SUCCESS ===")
+    print("\n=== SUCCESS ===")
     print(f"Processed image saved to: {output_path}")
     print(f"Total processing time: {duration:.2f} seconds")
     print("\nEverything is working 100% perfectly on your local CPU!")

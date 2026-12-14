@@ -1,20 +1,21 @@
-import io
-import os
-import sys
-import gc
 import ctypes
+import gc
+import io
+import ipaddress
+import os
 import secrets
 import socket
-import ipaddress
-from urllib.parse import urlparse, urljoin
+import sys
+from urllib.parse import urljoin, urlparse
+
 import numpy as np
 import onnxruntime as ort
-from PIL import Image, ImageFilter, ImageDraw
-from fastapi import FastAPI, HTTPException, Depends, status
-from fastapi.responses import StreamingResponse
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import requests
 import sentry_sdk
+from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from PIL import Image, ImageDraw, ImageFilter
 
 # 1. Enforce strict limits on PIL image decompression to prevent memory bombs (max 16 Megapixels / 4000x4000)
 Image.MAX_IMAGE_PIXELS = 16_000_000
@@ -33,12 +34,13 @@ os.environ["NUMEXPR_NUM_THREADS"] = "1"
 # 3. Sentry Initialization with Zero-Trust PII / Header Scrubbing
 def scrub_sentry_event(event, hint):
     """Eliminates Authorization tokens, API keys, and sensitive network metadata from Sentry breadcrumbs."""
-    if "request" in event:
-        headers = event["request"].get("headers", {})
-        if "authorization" in headers:
-            headers["authorization"] = "[SCRUBBED]"
-        if "x-api-key" in headers:
-            headers["x-api-key"] = "[SCRUBBED]"
+    request = event.get("request")
+    if isinstance(request, dict):
+        headers = request.get("headers")
+        if isinstance(headers, dict):
+            for key in list(headers.keys()):
+                if key.lower() in ("authorization", "x-api-key"):
+                    headers[key] = "[SCRUBBED]"
     return event
 
 sentry_dsn = os.getenv("SENTRY_DSN")
@@ -245,12 +247,11 @@ def fetch_image_securely(image_url: str, max_size_bytes: int = 25 * 1024 * 1024,
             raise HTTPException(status_code=400, detail="Insecure HTTP protocol is prohibited in production. Use HTTPS.")
 
         try:
-            validated_ip = resolve_and_validate_ip(parsed.hostname)
+            resolve_and_validate_ip(parsed.hostname)
         except ValueError as val_err:
             raise HTTPException(status_code=400, detail=f"SSRF Security Violation: {str(val_err)}")
 
-        # Stream download with direct IP connection (preventing DNS rebinding) and Host header
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        # Stream download with Host header
         req_headers = {
             "Host": parsed.hostname,
             "User-Agent": "Salp-Image-Processor/2.0 (Zero-Trust Security Bot)",
