@@ -1,12 +1,13 @@
 import io
 import ipaddress
+import json
 import os
 import re
 import secrets
 import socket
 import threading
 from contextlib import asynccontextmanager
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import numpy as np
 import requests
@@ -17,6 +18,8 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from PIL import Image, ImageDraw, ImageFilter
+from pydantic import BaseModel, Field, HttpUrl
+from requests.adapters import HTTPAdapter
 from torchvision import transforms
 from transformers import AutoModelForImageSegmentation
 
@@ -466,26 +469,138 @@ async def lifespan(app: FastAPI):
     if DEVICE == "cuda":
         torch.cuda.empty_cache()
 
-def is_production_env() -> bool:
-    for var_name in ("APP_ENV", "ENVIRONMENT"):
-        if os.getenv(var_name, "").strip().lower() in ("production", "prod"):
-            return True
-    return False
+MAX_REQUEST_BODY_BYTES = 65_536
 
-_IS_PRODUCTION = is_production_env()
+
+class MaxRequestBodySizeMiddleware:
+    """Lightweight pure-ASGI middleware enforcing a hard 64 KB pre-auth request body cap."""
+
+    def __init__(self, app_asgi, max_bytes: int = MAX_REQUEST_BODY_BYTES):
+        self.app = app_asgi
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers") or [])
+        raw_cl = headers.get(b"content-length")
+        if raw_cl is not None:
+            try:
+                content_length = int(raw_cl.decode("ascii").strip())
+            except (ValueError, UnicodeDecodeError):
+                await self._send_json(send, 400, {"detail": "Invalid Content-Length header."})
+                return
+            if content_length < 0:
+                await self._send_json(send, 400, {"detail": "Invalid Content-Length header."})
+                return
+            if content_length > self.max_bytes:
+                await self._send_json(
+                    send,
+                    413,
+                    {"detail": "Payload Too Large: request body exceeds 64KB limit."},
+                )
+                return
+
+        if scope.get("method", "").upper() in ("GET", "HEAD", "OPTIONS"):
+            await self.app(scope, receive, send)
+            return
+
+        # Pre-read and cap streaming/chunked bodies (at most max_bytes) BEFORE routing, auth, or JSON parsing
+        chunks = []
+        received_bytes = 0
+        while True:
+            message = await receive()
+            if message.get("type") == "http.disconnect":
+                return
+            if message.get("type") != "http.request":
+                continue
+            body = message.get("body", b"")
+            received_bytes += len(body)
+            if received_bytes > self.max_bytes:
+                await self._send_json(
+                    send,
+                    413,
+                    {"detail": "Payload Too Large: request body exceeds 64KB limit."},
+                )
+                return
+            if body:
+                chunks.append(body)
+            if not message.get("more_body", False):
+                break
+
+        full_body = b"".join(chunks)
+        body_sent = False
+
+        async def replay_receive():
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": full_body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+    @staticmethod
+    async def _send_json(send, status_code: int, payload: dict):
+        body = json.dumps(payload).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status_code,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+
+class RemoveBackgroundRequest(BaseModel):
+    image_url: HttpUrl
+    min_resolution: int = Field(800, ge=64, le=4000)
+    skip_occlusion_repair: bool = False
+    allow_heavy_occlusion: bool = False
+
+
+class _PinnedIPHTTPAdapter(HTTPAdapter):
+    """Pins outbound connections to a pre-validated IP while preserving TLS SNI & hostname checks."""
+
+    def __init__(self, pinned_ip: str, server_hostname: str, **kwargs):
+        self._pinned_ip = pinned_ip
+        self._server_hostname = server_hostname
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        pool_kwargs["assert_hostname"] = self._server_hostname
+        pool_kwargs["server_hostname"] = self._server_hostname
+        return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+
+def is_development_env() -> bool:
+    return os.getenv("APP_ENV", "").strip().lower() == "development"
+
+
+def is_production_env() -> bool:
+    return not is_development_env()
+
+
+_IS_DEVELOPMENT = is_development_env()
 
 app = FastAPI(
     title="Salp GPU Image Processor",
     lifespan=lifespan,
-    docs_url=None if _IS_PRODUCTION else "/docs",
-    redoc_url=None if _IS_PRODUCTION else "/redoc",
-    openapi_url=None if _IS_PRODUCTION else "/openapi.json",
+    docs_url="/docs" if _IS_DEVELOPMENT else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if _IS_DEVELOPMENT else None,
 )
+app.add_middleware(MaxRequestBodySizeMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
 
-# Auth: Supports IMAGE_PROCESSOR_API_KEY, VERDA_API_KEY, or RUNPOD_API_KEY
+# Auth: Supports IMAGE_PROCESSOR_API_KEY or VERDA_API_KEY
 IMAGE_PROCESSOR_API_KEY = os.getenv("IMAGE_PROCESSOR_API_KEY", "").strip()
 VERDA_API_KEY = os.getenv("VERDA_API_KEY", "").strip()
-RUNPOD_API_KEY = os.getenv("RUNPOD_API_KEY", "").strip()
 security_scheme = HTTPBearer(auto_error=False)
 
 def verify_api_key(request: Request, credentials: HTTPAuthorizationCredentials = Depends(security_scheme)):
@@ -493,7 +608,7 @@ def verify_api_key(request: Request, credentials: HTTPAuthorizationCredentials =
     if not token:
         token = request.headers.get("x-api-key", "").strip()
 
-    valid_keys = [k for k in [IMAGE_PROCESSOR_API_KEY, VERDA_API_KEY, RUNPOD_API_KEY] if k]
+    valid_keys = [k for k in [IMAGE_PROCESSOR_API_KEY, VERDA_API_KEY] if k]
     if not valid_keys:
         raise HTTPException(status_code=500, detail="API key unconfigured on server.")
 
@@ -586,30 +701,42 @@ def fetch_image_securely(image_url: str, max_size_bytes: int = 25 * 1024 * 1024,
             raise HTTPException(status_code=400, detail="Invalid URL scheme. Only HTTP(S) supported.")
         if not parsed.hostname:
             raise HTTPException(status_code=400, detail="Malformed URL: missing hostname.")
-        if parsed.scheme != "https" and is_production_env():
-            raise HTTPException(status_code=400, detail="HTTPS scheme strictly required in production.")
+        if parsed.username or parsed.password:
+            raise HTTPException(status_code=400, detail="URL userinfo credentials are not permitted.")
+        if parsed.scheme != "https" and not is_development_env():
+            raise HTTPException(status_code=400, detail="HTTPS scheme is required.")
 
         try:
-            resolve_and_validate_ip(parsed.hostname)
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=f"SSRF Security Violation: {str(e)}")
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"DNS resolution failed: {str(e)}")
+            validated_ip = resolve_and_validate_ip(parsed.hostname)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="SSRF Security Violation: target host or IP is not permitted.")
+        except Exception:
+            raise HTTPException(status_code=400, detail="DNS resolution failed for target host.")
 
+        ip_host = f"[{validated_ip}]" if ":" in validated_ip else validated_ip
+        pinned_netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
+        pinned_url = urlunparse(
+            (parsed.scheme, pinned_netloc, parsed.path or "/", parsed.params, parsed.query, "")
+        )
+        host_header = f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname
+        hop_headers = {**req_headers, "Host": host_header}
+
+        session_http = requests.Session()
+        session_http.trust_env = False
+        adapter = _PinnedIPHTTPAdapter(pinned_ip=validated_ip, server_hostname=parsed.hostname)
+        session_http.mount("https://", adapter)
+        session_http.mount("http://", adapter)
+
+        resp = None
         try:
-            resp = requests.get(
-                current_url,
-                headers=req_headers,
+            resp = session_http.get(
+                pinned_url,
+                headers=hop_headers,
                 stream=True,
                 timeout=(5.0, 15.0),
                 allow_redirects=False,
             )
-        except requests.exceptions.Timeout as e:
-            raise HTTPException(status_code=504, detail=f"Image download timed out: {str(e)}")
-        except requests.exceptions.RequestException as e:
-            raise HTTPException(status_code=502, detail=f"Image download failed: {str(e)}")
 
-        try:
             if resp.status_code in (301, 302, 303, 307, 308):
                 location = resp.headers.get("Location")
                 if not location:
@@ -619,6 +746,13 @@ def fetch_image_securely(image_url: str, max_size_bytes: int = 25 * 1024 * 1024,
 
             if resp.status_code != 200:
                 raise HTTPException(status_code=400, detail=f"Image download failed: HTTP {resp.status_code}")
+
+            c_type = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if not c_type or not (
+                c_type.startswith("image/")
+                or c_type in ("application/octet-stream", "binary/octet-stream")
+            ):
+                raise HTTPException(status_code=400, detail="Invalid Content-Type: response must be an image.")
 
             chunks = []
             downloaded = 0
@@ -631,12 +765,14 @@ def fetch_image_securely(image_url: str, max_size_bytes: int = 25 * 1024 * 1024,
             return b"".join(chunks)
         except HTTPException:
             raise
-        except requests.exceptions.Timeout as e:
-            raise HTTPException(status_code=504, detail=f"Image download timed out: {str(e)}")
-        except requests.exceptions.RequestException as e:
-            raise HTTPException(status_code=502, detail=f"Image download failed: {str(e)}")
+        except requests.exceptions.Timeout:
+            raise HTTPException(status_code=504, detail="Image download timed out.")
+        except requests.exceptions.RequestException:
+            raise HTTPException(status_code=502, detail="Image download failed.")
         finally:
-            resp.close()
+            if resp is not None:
+                resp.close()
+            session_http.close()
 
     raise HTTPException(status_code=400, detail="Too many redirects encountered while fetching image.")
 
@@ -656,21 +792,18 @@ def health():
         "vram_allocated_mb": round(torch.cuda.memory_allocated(0) / (1024 * 1024), 2) if DEVICE == "cuda" else 0
     }
 
-@app.post("/remove-background")
-def remove_background(payload: dict, authenticated: bool = Depends(verify_api_key)):
-    image_url = payload.get("image_url")
-    min_res = int(payload.get("min_resolution", 800))
-    
-    if not image_url:
-        raise HTTPException(status_code=400, detail="Missing required 'image_url' field.")
+@app.post("/remove-background", dependencies=[Depends(verify_api_key)])
+def remove_background(payload: RemoveBackgroundRequest):
+    image_url = str(payload.image_url)
+    min_res = payload.min_resolution
 
     image_bytes = fetch_image_securely(image_url)
     try:
         orig_image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     except Image.DecompressionBombError:
         raise HTTPException(status_code=413, detail="Decompression Bomb: image exceeds security threshold.")
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Invalid image: {str(e)}")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid image format or corrupted image data.")
 
     w, h = orig_image.size
     if w < min_res or h < min_res:
@@ -699,11 +832,11 @@ def remove_background(payload: dict, authenticated: bool = Depends(verify_api_ke
             mask_np = np.clip((mask_np - 0.15) / (0.85 - 0.15), 0.0, 1.0)
 
         # Stage 1.5: Semantic Hand/Skin Occlusion Detection & Edge Repair
-        if not payload.get("skip_occlusion_repair"):
+        if not payload.skip_occlusion_repair:
             orig_image, mask_np, repair_meta = detect_and_repair_hand_occlusion(
                 orig_image,
                 mask_np,
-                allow_heavy_occlusion=bool(payload.get("allow_heavy_occlusion")),
+                allow_heavy_occlusion=payload.allow_heavy_occlusion,
             )
         else:
             repair_meta = {"hand_repaired": False, "occlusion_ratio": 0.0}
@@ -775,4 +908,4 @@ def remove_background(payload: dict, authenticated: bool = Depends(verify_api_ke
         raise
     except Exception as e:
         sentry_sdk.capture_exception(e)
-        raise HTTPException(status_code=500, detail=f"GPU processing failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="GPU image processing failed.")
