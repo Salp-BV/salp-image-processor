@@ -16,11 +16,12 @@ ENV PATH="/opt/venv/bin:$PATH"
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Pre-bake high-accuracy lightweight U2Net ONNX weights (168MB) with download retries
+# Pre-bake high-accuracy lightweight U2Net ONNX weights (168MB) with SHA-256 verification
 RUN mkdir -p models && \
     curl -sSL --retry 5 --retry-delay 2 --connect-timeout 30 \
     "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx" \
-    -o models/u2net.onnx
+    -o models/u2net.onnx && \
+    echo "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491  models/u2net.onnx" | sha256sum -c -
 
 # Stage 2: Final minimal & rootless runtime stage
 FROM python:3.10-slim-bookworm AS runner
@@ -38,13 +39,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy virtual environment and model from builder stage
-COPY --from=builder /opt/venv /opt/venv
-COPY --from=builder /app/models /app/models
-COPY app.py .
+# Copy virtual environment and model from builder stage (root:root read-only)
+COPY --chown=root:root --from=builder /opt/venv /opt/venv
+COPY --chown=root:root --from=builder /app/models /app/models
+COPY --chown=root:root --chmod=0644 app.py /app/app.py
 
-# Grant permissions to unprivileged user
-RUN chown -R appuser:appgroup /app /opt/venv
+# Keep /app and /opt/venv root-owned (0755); only /app/.cache and /tmp writable by appuser
+RUN mkdir -p /app/.cache /tmp && \
+    chown root:root /app /opt/venv /app/models && \
+    chmod 0755 /app /opt/venv /app/models && \
+    chown -R appuser:appgroup /app/.cache /tmp && \
+    chmod 1777 /tmp
 
 USER appuser
 
