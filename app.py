@@ -46,17 +46,28 @@ def scrub_sentry_event(event, hint):
                     headers[key] = "[SCRUBBED]"
     return event
 
+def _build_sentry_init_kwargs(dsn: str, environment: str, traces_rate: float) -> dict:
+    kwargs = {
+        "dsn": dsn,
+        "environment": environment,
+        "traces_sample_rate": traces_rate,
+        "before_send": scrub_sentry_event,
+    }
+    try:
+        from sentry_sdk.consts import DEFAULT_OPTIONS
+
+        if "send_default_pii" in DEFAULT_OPTIONS:
+            kwargs["send_default_pii"] = False
+    except Exception:
+        pass
+    return kwargs
+
+
 sentry_dsn = os.getenv("SENTRY_DSN")
 if sentry_dsn:
     sentry_env = os.getenv("APP_ENV", os.getenv("ENVIRONMENT", "production")).lower()
     traces_rate = 1.0 if sentry_env in ["development", "staging", "stg"] else float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.1"))
-    sentry_sdk.init(
-        dsn=sentry_dsn,
-        environment=sentry_env,
-        traces_sample_rate=traces_rate,
-        before_send=scrub_sentry_event,
-        send_default_pii=False,
-    )
+    sentry_sdk.init(**_build_sentry_init_kwargs(sentry_dsn, sentry_env, traces_rate))
 
 MAX_REQUEST_BODY_BYTES = 65_536
 

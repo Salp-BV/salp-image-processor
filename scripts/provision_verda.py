@@ -51,7 +51,7 @@ def get_auth_headers() -> dict:
     }
 
 def ensure_ghcr_credentials(headers: dict):
-    cred_name = "ghcr-salp-registry"
+    cred_name = os.getenv("VERDA_REGISTRY_CREDENTIAL", "ghcr-salp-registry-v2").strip() or "ghcr-salp-registry-v2"
     resp = requests.get(f"{API_BASE}/container-registry-credentials", headers=headers, timeout=45)
     if resp.status_code == 200:
         creds = resp.json()

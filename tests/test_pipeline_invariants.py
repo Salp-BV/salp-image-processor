@@ -501,6 +501,23 @@ def test_scrub_sentry_event_handles_missing_or_none_headers(target):
     assert mod.scrub_sentry_event({"request": {"headers": None}}, {}) == {"request": {"headers": None}}
 
 
+@pytest.mark.parametrize("target", ["gpu", "cpu"])
+def test_build_sentry_init_kwargs_compatible_with_v2_and_v3(target, monkeypatch):
+    import sentry_sdk.consts
+
+    mod = _load_app_gpu() if target == "gpu" else _load_app_cpu()
+    # Simulate sentry-sdk v3 where send_default_pii is removed from DEFAULT_OPTIONS
+    monkeypatch.setattr(sentry_sdk.consts, "DEFAULT_OPTIONS", {"dsn": None, "environment": None})
+    kwargs_v3 = mod._build_sentry_init_kwargs("https://abc@glitchtip.salp.shop/1", "staging", 1.0)
+    assert "send_default_pii" not in kwargs_v3
+    assert kwargs_v3["before_send"] is mod.scrub_sentry_event
+
+    # Simulate sentry-sdk v2 where send_default_pii is supported
+    monkeypatch.setattr(sentry_sdk.consts, "DEFAULT_OPTIONS", {"send_default_pii": False})
+    kwargs_v2 = mod._build_sentry_init_kwargs("https://abc@glitchtip.salp.shop/1", "staging", 1.0)
+    assert kwargs_v2["send_default_pii"] is False
+
+
 # ---------------------------------------------------------------------------
 # AGENTS.md Byte-Budget & Instruction Standard Guard
 # ---------------------------------------------------------------------------
