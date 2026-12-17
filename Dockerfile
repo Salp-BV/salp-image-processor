@@ -1,5 +1,5 @@
 # Stage 1: Builder stage
-FROM python:3.10-slim-bookworm AS builder
+FROM python:3.11-slim-bookworm AS builder
 
 WORKDIR /app
 
@@ -14,7 +14,8 @@ RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
+    pip install --no-cache-dir -r requirements.txt
 
 # Pre-bake high-accuracy lightweight U2Net ONNX weights (168MB) with SHA-256 verification
 RUN mkdir -p models && \
@@ -24,7 +25,7 @@ RUN mkdir -p models && \
     echo "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491  models/u2net.onnx" | sha256sum -c -
 
 # Stage 2: Final minimal & rootless runtime stage
-FROM python:3.10-slim-bookworm AS runner
+FROM python:3.11-slim-bookworm AS runner
 
 # Create dedicated unprivileged non-root system user & group
 RUN groupadd -g 10001 appgroup && \
