@@ -42,6 +42,7 @@ RUN mkdir -p /app/models /app/.cache && \
       'e7b8c2a74f6cea6a59553d517f71d47f2c1d90e670a13416af17c25fe2f3dc52  /app/models/birefnet/BiRefNet_config.py' \
       '208771ae626f653d64128fbf2d6ac9f8e645c5cc5e286258a73ec3322bbfe5ef  /app/models/birefnet/birefnet.py' \
       'b95f5806bfcd575ccff2a9f08816ae0e5d4df1e81b48797f9997f68b531404a5  /app/models/birefnet/handler.py' \
+      '9ab37426bf4de0567af6b5d21b16151357149139362e6e8992021b8ce356a154  /app/models/birefnet/model.safetensors' \
       | sha256sum -c -
 
 # Stage 2: Hardened Rootless Runtime
